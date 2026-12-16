@@ -292,4 +292,37 @@ describe("NATSMessageProvider", () => {
 		expect(received).toEqual([{ ...message, providerId: "@qified/nats" }]);
 		await provider.disconnect();
 	});
+
+	test("should deliver the next message after a handler throws", async () => {
+		const provider = new NatsMessageProvider();
+		const subject = `handler-throw-${Date.now()}`;
+		let calls = 0;
+		await provider.subscribe(subject, {
+			async handler() {
+				calls += 1;
+				if (calls === 1) {
+					throw new Error("handler failure");
+				}
+			},
+		});
+
+		await provider.publish(subject, { id: "1", data: "first" });
+		const firstDeadline = Date.now() + 2000;
+		while (calls < 1 && Date.now() < firstDeadline) {
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 20);
+			});
+		}
+
+		await provider.publish(subject, { id: "2", data: "second" });
+		const secondDeadline = Date.now() + 2000;
+		while (calls < 2 && Date.now() < secondDeadline) {
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 20);
+			});
+		}
+
+		expect(calls).toBe(2);
+		await provider.disconnect();
+	});
 });

@@ -238,6 +238,55 @@ describe("RabbitMqMessageProvider (edge cases requiring mocks)", () => {
 		await provider.disconnect();
 	});
 
+	test("should nack a valid message when the handler throws and keep the consumer", async () => {
+		const channel = createMockChannel();
+		const connection = createMockConnection(channel);
+		mockConnect.mockResolvedValue(connection);
+
+		let consumerCallback: (msg: unknown) => Promise<void>;
+		(channel.consume as Mock).mockImplementation(
+			async (_queue: string, cb: (msg: unknown) => Promise<void>) => {
+				consumerCallback = cb;
+				return { consumerTag: "ctag-test" };
+			},
+		);
+
+		let calls = 0;
+		const provider = new RabbitMqMessageProvider();
+		await provider.subscribe("topic", {
+			id: "h1",
+			handler: async () => {
+				calls += 1;
+				if (calls === 1) {
+					throw new Error("handler failure");
+				}
+			},
+		});
+
+		const first = {
+			content: Buffer.from(
+				JSON.stringify({ id: "1", data: "one", providerId: "p" }),
+			),
+		};
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(first);
+		expect(calls).toBe(1);
+		expect(channel.nack).toHaveBeenCalledWith(first, false, false);
+		expect(channel.ack).not.toHaveBeenCalled();
+
+		const second = {
+			content: Buffer.from(
+				JSON.stringify({ id: "2", data: "two", providerId: "p" }),
+			),
+		};
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(second);
+		expect(calls).toBe(2);
+		expect(channel.ack).toHaveBeenCalledWith(second);
+
+		await provider.disconnect();
+	});
+
 	test("should handle message when subscriptions map is cleared", async () => {
 		const channel = createMockChannel();
 		const connection = createMockConnection(channel);

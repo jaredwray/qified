@@ -293,7 +293,7 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		await provider.disconnect(true);
 	});
 
-	test("should nack a task body that is not JSON and then deliver the next task", async () => {
+	test("should nack a task body that is not a task and then deliver the next task", async () => {
 		const channel = createMockChannel();
 		const connection = createMockConnection(channel);
 		mockConnect.mockResolvedValue(connection);
@@ -317,11 +317,13 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 			},
 		});
 
-		const bad = { content: Buffer.from("not-json{") };
-		// biome-ignore lint/style/noNonNullAssertion: set by mock
-		await consumerCallback!(bad);
+		for (const body of ["not-json{", "null", "123", '{"id":7}']) {
+			const bad = { content: Buffer.from(body) };
+			// biome-ignore lint/style/noNonNullAssertion: set by mock
+			await consumerCallback!(bad);
+			expect(channel.nack).toHaveBeenCalledWith(bad, false, false);
+		}
 		expect(tasks).toHaveLength(0);
-		expect(channel.nack).toHaveBeenCalledWith(bad, false, false);
 		expect(channel.ack).not.toHaveBeenCalled();
 
 		const task: Task = { id: "t1", data: { message: "hi" } };
