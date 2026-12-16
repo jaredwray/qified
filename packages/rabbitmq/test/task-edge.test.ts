@@ -293,6 +293,47 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		await provider.disconnect(true);
 	});
 
+	test("should nack a task body that is not JSON and then deliver the next task", async () => {
+		const channel = createMockChannel();
+		const connection = createMockConnection(channel);
+		mockConnect.mockResolvedValue(connection);
+
+		let consumerCallback: (msg: unknown) => Promise<void>;
+		(channel.consume as Mock).mockImplementation(
+			async (_queue: string, cb: (msg: unknown) => Promise<void>) => {
+				consumerCallback = cb;
+				return { consumerTag: "ctag-test" };
+			},
+		);
+
+		const provider = new RabbitMqTaskProvider({
+			reconnectTimeInSeconds: 0,
+		});
+		const tasks: Task[] = [];
+		await provider.dequeue("test-q", {
+			id: "h1",
+			handler: async (task) => {
+				tasks.push(task);
+			},
+		});
+
+		const bad = { content: Buffer.from("not-json{") };
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(bad);
+		expect(tasks).toHaveLength(0);
+		expect(channel.nack).toHaveBeenCalledWith(bad, false, false);
+		expect(channel.ack).not.toHaveBeenCalled();
+
+		const task: Task = { id: "t1", data: { message: "hi" } };
+		const good = { content: Buffer.from(JSON.stringify(task)) };
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(good);
+		expect(tasks).toEqual([task]);
+		expect(channel.ack).toHaveBeenCalledWith(good);
+
+		await provider.disconnect(true);
+	});
+
 	test("should clear reconnect timer on disconnect", async () => {
 		vi.useFakeTimers();
 

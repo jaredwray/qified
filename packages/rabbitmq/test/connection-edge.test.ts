@@ -38,6 +38,7 @@ function createMockChannel(): ConfirmChannel {
 		consume: vi.fn().mockResolvedValue({ consumerTag: `ctag-${Date.now()}` }),
 		cancel: vi.fn().mockResolvedValue({}),
 		ack: vi.fn(),
+		nack: vi.fn(),
 		close: vi.fn().mockResolvedValue(undefined),
 	} as unknown as ConfirmChannel;
 }
@@ -190,6 +191,49 @@ describe("RabbitMqMessageProvider (edge cases requiring mocks)", () => {
 		// biome-ignore lint/style/noNonNullAssertion: set by mock
 		await consumerCallback!(null);
 		expect(received).toHaveLength(1);
+
+		await provider.disconnect();
+	});
+
+	test("should nack a payload that is not JSON and keep the consumer", async () => {
+		const channel = createMockChannel();
+		const connection = createMockConnection(channel);
+		mockConnect.mockResolvedValue(connection);
+
+		let consumerCallback: (msg: unknown) => Promise<void>;
+		(channel.consume as Mock).mockImplementation(
+			async (_queue: string, cb: (msg: unknown) => Promise<void>) => {
+				consumerCallback = cb;
+				return { consumerTag: "ctag-test" };
+			},
+		);
+
+		const received: Message[] = [];
+		const provider = new RabbitMqMessageProvider();
+		await provider.subscribe("topic", {
+			id: "h1",
+			handler: async (msg) => {
+				received.push(msg);
+			},
+		});
+
+		const bad = { content: Buffer.from("not-json{") };
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(bad);
+		expect(received).toHaveLength(0);
+		expect(channel.nack).toHaveBeenCalledWith(bad, false, false);
+		expect(channel.ack).not.toHaveBeenCalled();
+
+		const goodBody: Message = {
+			id: "2",
+			data: "ok",
+			providerId: "@qified/rabbitmq",
+		};
+		const good = { content: Buffer.from(JSON.stringify(goodBody)) };
+		// biome-ignore lint/style/noNonNullAssertion: set by mock
+		await consumerCallback!(good);
+		expect(received).toEqual([goodBody]);
+		expect(channel.ack).toHaveBeenCalledWith(good);
 
 		await provider.disconnect();
 	});

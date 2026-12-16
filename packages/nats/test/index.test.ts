@@ -1,3 +1,4 @@
+import { connect } from "@nats-io/transport-node";
 import { type Message, Qified } from "qified";
 import { describe, expect, test } from "vitest";
 import {
@@ -252,6 +253,43 @@ describe("NATSMessageProvider", () => {
 		expect(received).toEqual({ ...message, providerId: customId });
 
 		await provider.unsubscribe("test-topic", handlerId);
+		await provider.disconnect();
+	});
+
+	test("should deliver the next message after a payload that is not JSON", async () => {
+		const provider = new NatsMessageProvider();
+		const subject = `bad-json-${Date.now()}`;
+		const received: Message[] = [];
+		await provider.subscribe(subject, {
+			async handler(message) {
+				received.push(message);
+			},
+		});
+
+		const nc = await connect({ servers: defaultNatsUri });
+		try {
+			nc.publish(subject, new TextEncoder().encode("not-json{"));
+			await nc.flush();
+		} finally {
+			await nc.close();
+		}
+
+		// The bad payload has time to arrive before the valid message.
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		const message: Omit<Message, "providerId"> = { id: "2", data: "ok" };
+		await provider.publish(subject, message);
+
+		const deadline = Date.now() + 2000;
+		while (received.length === 0 && Date.now() < deadline) {
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 20);
+			});
+		}
+
+		expect(received).toEqual([{ ...message, providerId: "@qified/nats" }]);
 		await provider.disconnect();
 	});
 });
