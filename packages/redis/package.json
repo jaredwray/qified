@@ -38,7 +38,7 @@
   "license": "MIT",
   "dependencies": {
     "hookified": "^3.0.3",
-    "redis": "^6.2.1"
+    "redis": "^6.4.0"
   },
   "peerDependencies": {
     "qified": "workspace:^"
