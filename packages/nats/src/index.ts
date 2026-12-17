@@ -197,9 +197,15 @@ export class NatsMessageProvider implements MessageProvider {
 
 			(async () => {
 				for await (const m of sub) {
-					const message = JSON.parse(m.string()) as Message;
-					const handlers = this.subscriptions.get(topic) ?? [];
-					await Promise.all(handlers.map(async (sub) => sub.handler(message)));
+					try {
+						const message = JSON.parse(m.string()) as Message;
+						const handlers = this.subscriptions.get(topic) ?? [];
+						await Promise.all(
+							handlers.map(async (sub) => sub.handler(message)),
+						);
+					} catch {
+						// A bad payload or a handler error must not stop this subscription.
+					}
 				}
 			})();
 		}

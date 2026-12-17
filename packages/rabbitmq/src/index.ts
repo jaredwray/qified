@@ -396,11 +396,19 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	): Promise<void> {
 		await channel.assertQueue(topic);
 		const { consumerTag } = await channel.consume(topic, async (message_) => {
-			if (message_) {
+			if (!message_) {
+				return;
+			}
+
+			try {
 				const message = JSON.parse(message_.content.toString()) as Message;
 				const handlers = this.subscriptions.get(topic) ?? [];
 				await Promise.all(handlers.map(async (sub) => sub.handler(message)));
 				channel.ack(message_);
+			} catch {
+				// A bad payload or a handler error must not stop the consumer.
+				// Do not requeue the delivery. A restart would receive it again.
+				channel.nack(message_, false, false);
 			}
 		});
 		this._consumerTags.set(topic, consumerTag);

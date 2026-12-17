@@ -350,7 +350,27 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 					return;
 				}
 
-				const task = JSON.parse(message_.content.toString()) as Task;
+				let task: Task | undefined;
+				try {
+					const value: unknown = JSON.parse(message_.content.toString());
+					if (
+						typeof value === "object" &&
+						value !== null &&
+						typeof (value as Task).id === "string"
+					) {
+						task = value as Task;
+					}
+				} catch {
+					// The check below rejects a payload that is not JSON.
+				}
+
+				if (!task) {
+					// A body that is not a task must not stop the consumer.
+					// Do not requeue the delivery. A restart would receive it again.
+					channel.nack(message_, false, false);
+					return;
+				}
+
 				const handlers = this._taskHandlers.get(queue);
 				/* v8 ignore next 4 -- @preserve */
 				if (!handlers || handlers.length === 0) {
