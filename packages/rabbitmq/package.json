@@ -37,7 +37,7 @@
   "author": "Jared Wray <me@jaredwray.com>",
   "license": "MIT",
   "dependencies": {
-    "amqplib": "^2.0.1",
+    "amqplib": "^2.4.3",
     "hookified": "^3.0.3"
   },
   "peerDependencies": {
