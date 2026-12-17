@@ -37,7 +37,7 @@
   "author": "Jared Wray <me@jaredwray.com>",
   "license": "MIT",
   "dependencies": {
-    "hookified": "^3.0.3",
+    "hookified": "^3.3.0",
     "redis": "^6.4.0"
   },
   "peerDependencies": {

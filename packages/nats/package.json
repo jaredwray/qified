@@ -44,7 +44,7 @@
   "dependencies": {
     "@nats-io/jetstream": "^3.5.0",
     "@nats-io/transport-node": "^3.5.0",
-    "hookified": "^3.0.3"
+    "hookified": "^3.3.0"
   },
   "peerDependencies": {
     "qified": "workspace:^"
