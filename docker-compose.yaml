@@ -22,7 +22,7 @@ services:
       - "6380:6379" # Valkey port (host 6380; redis already uses 6379)
 
   nats:
-    image: nats:2.15.2@sha256:b6c40dcfe5ae9174dcafa9c43f800afb93b8b0ffcde02ac00efc6b66031d9a50
+    image: nats:2.15.3@sha256:6d7d130826bfe0aab94096ad635de3475b963b128e0a5788ba84fe9f76c51961
     container_name: nats
     command: ["-js"]
     ports:
