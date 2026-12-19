@@ -9,6 +9,61 @@ services:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest
 
+  greyRMQ:
+    image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
+    hostname: greyRMQ
+    container_name: greyRMQ
+    environment:
+      RABBITMQ_ERLANG_COOKIE: "super-secret-cluster-cookie"
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: password
+    ports:
+      - "5673:5672"
+      - "15673:15672" # Management UI (http://localhost:15673)
+    volumes:
+      - ./packages/rabbitmq/test/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - rabbit-net
+
+  redRMQ:
+    image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
+    hostname: redRMQ
+    container_name: redRMQ
+    environment:
+      RABBITMQ_ERLANG_COOKIE: "super-secret-cluster-cookie"
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: password
+    ports:
+      - "5674:5672"
+      - "15674:15672"
+    volumes:
+      - ./packages/rabbitmq/test/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - rabbit-net
+    depends_on:
+      - greyRMQ
+
+  brownRMQ:
+    image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
+    hostname: brownRMQ
+    container_name: brownRMQ
+    environment:
+      RABBITMQ_ERLANG_COOKIE: "super-secret-cluster-cookie"
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: password
+    ports:
+      - "5675:5672"
+      - "15675:15672"
+    volumes:
+      - ./packages/rabbitmq/test/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - rabbit-net
+    depends_on:
+      - greyRMQ
+
   redis:
     image: redis:8.12.2@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
     container_name: redis
@@ -27,3 +82,9 @@ services:
     command: ["-js"]
     ports:
       - "4222:4222" # NATS port
+
+networks:
+  rabbit-net:
+    # RabbitMQ cluster rejects guest user as the incoming connection from app is
+    # seen as coming from a remote machine.
+    driver: bridge

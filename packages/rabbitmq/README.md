@@ -220,6 +220,39 @@ Returns statistics for the given queue:
 
 Purges all tasks from the queue and its dead-letter queue, and clears all in-memory tracking state.
 
+### RabbitMqClusterTaskProvider and RabbitMqClusterMessageProvider
+
+With multi-node RabbitMQ cluster:
+
+```ts
+const uris = [
+        "amqp://user:password@localhost:5673",
+	    "amqp://user:password@localhost:5674",
+	    "amqp://user:password@localhost:5675",
+]
+
+const assertQueueOptions = {
+		durable: true,
+        arguments: {
+                "x-queue-type": "quorum"
+        }
+}
+```
+
+```ts
+import { RabbitMqTaskProvider } from "@qified/rabbitmq";
+
+const taskProvider = new RabbitMqTaskProvider({ uris, assertQueueOptions });
+```
+
+```ts
+import { RabbitMqClusterMessageProvider } from "@qified/rabbitmq";
+
+const messageProvider = new RabbitMqClusterMessageProvider({ uris, assertQueueOptions });
+```
+
+Check the [tests](https://github.com/techntools/qified/tree/main/packages/rabbitmq/test) and [docker-compose.yml](https://github.com/techntools/qified/blob/main/docker-compose.yaml) for use in cluster deployment.
+
 ## Contributing
 
 Contributions are welcome! Please read the [CONTRIBUTING.md](../../CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) for details on our process.
@@ -227,4 +260,3 @@ Contributions are welcome! Please read the [CONTRIBUTING.md](../../CONTRIBUTING.
 ## License
 
 MIT © Jared Wray. See [LICENSE](../../LICENSE) for details.
-

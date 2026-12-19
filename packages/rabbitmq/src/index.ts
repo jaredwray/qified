@@ -1,5 +1,12 @@
 import { Buffer } from "node:buffer";
-import { type ChannelModel, type ConfirmChannel, connect } from "amqplib";
+import type { AmqpConnectionManager } from "amqp-connection-manager";
+import amqpConnectionManager from "amqp-connection-manager";
+import {
+	type ChannelModel,
+	type ConfirmChannel,
+	connect,
+	type Options,
+} from "amqplib";
 import {
 	type Message,
 	type MessageProvider,
@@ -11,6 +18,8 @@ export {
 	defaultRabbitMqTaskId,
 	defaultRetries as defaultTaskRetries,
 	defaultTimeout as defaultTaskTimeout,
+	RabbitMqClusterTaskProvider,
+	type RabbitMqClusterTaskProviderOptions,
 	RabbitMqTaskProvider,
 	type RabbitMqTaskProviderOptions,
 } from "./task.js";
@@ -35,7 +44,17 @@ export type RabbitMqMessageProviderOptions = {
 	 * @default 5
 	 */
 	reconnectTimeInSeconds?: number;
+	/**
+	 * Multi-node RabbitMQ cluster URIs
+	 */
+	assertQueueOptions?: Options.AssertQueue;
 };
+
+export type RabbitMqClusterMessageProviderOptions =
+	RabbitMqMessageProviderOptions & {
+		/** Multi-node RabbitMQ cluster URIs */
+		uris: string[];
+	};
 
 export const defaultRabbitMqUri = "amqp://localhost:5672";
 export const defaultRabbitMqId = "@qified/rabbitmq";
@@ -49,16 +68,17 @@ export const defaultReconnectTimeInSeconds = 5;
  */
 export class RabbitMqMessageProvider implements MessageProvider {
 	public subscriptions = new Map<string, TopicHandler[]>();
-	private _connection: ChannelModel | undefined;
-	private _channel: ConfirmChannel | undefined;
-	private readonly _consumerTags = new Map<string, string>();
-	private _uri: string;
-	private _id: string;
-	private _reconnectTimeInSeconds: number;
-	private _reconnecting = false;
-	private _closing = false;
-	private _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-	private _connectionPromise: Promise<void> | null = null;
+	protected _assertQueueOptions: Options.AssertQueue;
+	protected _connection: ChannelModel | AmqpConnectionManager | undefined;
+	protected _channel: ConfirmChannel | undefined;
+	protected readonly _consumerTags = new Map<string, string>();
+	protected _uri: string;
+	protected _id: string;
+	protected _reconnectTimeInSeconds: number;
+	protected _reconnecting = false;
+	protected _closing = false;
+	protected _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	protected _connectionPromise: Promise<void> | null = null;
 
 	/**
 	 * Creates an instance of RabbitMqMessageProvider.
@@ -69,6 +89,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 		this._id = options.id ?? defaultRabbitMqId;
 		this._reconnectTimeInSeconds =
 			options.reconnectTimeInSeconds ?? defaultReconnectTimeInSeconds;
+		this._assertQueueOptions = options.assertQueueOptions ?? { durable: true };
 	}
 
 	/**
@@ -170,7 +191,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 		message: Omit<Message, "providerId">,
 	): Promise<void> {
 		const channel = await this.getChannel();
-		await channel.assertQueue(topic);
+		await channel.assertQueue(topic, this._assertQueueOptions);
 		const messageWithProvider: Message = {
 			...message,
 			providerId: this._id,
@@ -288,7 +309,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	 * Concurrent callers are gated by {@link _connectionPromise} so only one
 	 * underlying connection is opened per lifecycle, even under high concurrency.
 	 */
-	private async _connect(): Promise<void> {
+	protected async _connect(): Promise<void> {
 		if (this._closing) {
 			// Refuse to start a new connection while disconnect() is in progress;
 			// otherwise it would resolve after disconnect returns and leak.
@@ -331,7 +352,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	 * Schedules a reconnection attempt after the configured delay.
 	 * Skips if reconnection is disabled or already in progress.
 	 */
-	private _scheduleReconnect(): void {
+	protected _scheduleReconnect(): void {
 		if (
 			this._reconnectTimeInSeconds <= 0 ||
 			this._reconnecting ||
@@ -349,7 +370,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	/**
 	 * Attempts to reconnect to RabbitMQ and re-establish all active subscriptions.
 	 */
-	private async _attemptReconnect(): Promise<void> {
+	protected async _attemptReconnect(): Promise<void> {
 		if (this._reconnecting || this._closing) {
 			return;
 		}
@@ -390,11 +411,12 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	 * @param {ConfirmChannel} channel The channel to set up the consumer on.
 	 * @param {string} topic The topic to consume from.
 	 */
-	private async _setupConsumer(
+	protected async _setupConsumer(
 		channel: ConfirmChannel,
 		topic: string,
 	): Promise<void> {
-		await channel.assertQueue(topic);
+		await channel.assertQueue(topic, this._assertQueueOptions);
+
 		const { consumerTag } = await channel.consume(topic, async (message_) => {
 			if (!message_) {
 				return;
@@ -415,6 +437,93 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	}
 }
 
+export class RabbitMqClusterMessageProvider extends RabbitMqMessageProvider {
+	protected _uris: string[];
+
+	constructor(options: RabbitMqClusterMessageProviderOptions) {
+		super({
+			assertQueueOptions: {
+				durable: true,
+				arguments: {
+					"x-queue-type": "quorum",
+				},
+			},
+			...options,
+		});
+		this._uris = options.uris;
+	}
+
+	/**
+	 * Gets or sets the URI for the RabbitMQ server.
+	 * @returns {string} The URI of the RabbitMQ server.
+	 */
+	public get uris(): string[] {
+		return this._uris;
+	}
+
+	/**
+	 * Sets the URI for the RabbitMQ server and resets the connection and channel.
+	 * @param {string} value The new URI for the RabbitMQ server.
+	 */
+	public set uris(value: string[]) {
+		this._uris = value;
+		this._connection = undefined;
+		this._channel = undefined;
+		// Drop the cached connect promise so the next _connect() opens a fresh
+		// connection against the new URI instead of resolving against the old one.
+		this._connectionPromise = null;
+	}
+
+	protected async _connect(): Promise<void> {
+		if (this._closing) {
+			// Refuse to start a new connection while disconnect() is in progress;
+			// otherwise it would resolve after disconnect returns and leak.
+			throw new Error("MessageProvider is disconnecting");
+		}
+
+		if (!this._connectionPromise) {
+			this._connectionPromise = new Promise((resolve, reject) => {
+				try {
+					this._connection = amqpConnectionManager.connect(this._uris);
+					this._connection.on("connect", ({ connection }) => {
+						this._connection?.createChannel({
+							setup: async (channel: ConfirmChannel) => {
+								this._channel = channel;
+								await this._channel.prefetch(1);
+								resolve();
+							},
+						});
+
+						connection.on("close", () => {
+							this._channel = undefined;
+							this._connection = undefined;
+							// Drop the cached promise so the next caller re-connects
+							// instead of resolving against the dead connection.
+							this._connectionPromise = null;
+							if (!this._closing) {
+								this._scheduleReconnect();
+							}
+						});
+					});
+
+					this._connection.on("connectFailed", () => {
+						reject(new Error("MessageProvider failed to connect"));
+					});
+
+					this._connection.on("error", (err) => {
+						reject(err);
+					});
+				} catch (error) {
+					this._connectionPromise = null;
+					reject(error);
+				}
+			});
+		}
+
+		return this._connectionPromise;
+	}
+}
+
 /**
  * Creates a new instance of Qified with a RabbitMQ message provider.
  * This is a convenience function for quickly setting up a Qified instance with RabbitMQ.
@@ -429,7 +538,18 @@ export class RabbitMqMessageProvider implements MessageProvider {
  * });
  * ```
  */
-export function createQified(options?: RabbitMqMessageProviderOptions): Qified {
-	const provider = new RabbitMqMessageProvider(options);
-	return new Qified({ messageProviders: [provider] });
+export function createQified(
+	options?:
+		| RabbitMqMessageProviderOptions
+		| RabbitMqClusterMessageProviderOptions,
+): Qified {
+	if (options && "uris" in options) {
+		return new Qified({
+			messageProviders: [new RabbitMqClusterMessageProvider(options)],
+		});
+	} else {
+		return new Qified({
+			messageProviders: [new RabbitMqMessageProvider(options)],
+		});
+	}
 }
