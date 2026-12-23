@@ -11,7 +11,10 @@ import {
 	test,
 	vi,
 } from "vitest";
-import { RabbitMqTaskProvider } from "../src/index.js";
+import {
+	RabbitMqClusterTaskProvider,
+	RabbitMqTaskProvider,
+} from "../src/index.js";
 
 // Mock amqplib
 vi.mock("amqplib", () => ({
@@ -318,7 +321,7 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		});
 
 		for (const body of ["not-json{", "null", "123", '{"id":7}']) {
-			const bad = { content: Buffer.from(body) };
+			const bad = { content: Buffer.from(body), properties: {} };
 			// biome-ignore lint/style/noNonNullAssertion: set by mock
 			await consumerCallback!(bad);
 			expect(channel.nack).toHaveBeenCalledWith(bad, false, false);
@@ -327,7 +330,10 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		expect(channel.ack).not.toHaveBeenCalled();
 
 		const task: Task = { id: "t1", data: { message: "hi" } };
-		const good = { content: Buffer.from(JSON.stringify(task)) };
+		const good = {
+			content: Buffer.from(JSON.stringify(task)),
+			properties: {},
+		};
 		// biome-ignore lint/style/noNonNullAssertion: set by mock
 		await consumerCallback!(good);
 		expect(tasks).toEqual([task]);
@@ -801,5 +807,434 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		expect(mockConnect).toHaveBeenCalledTimes(2);
 
 		await provider.disconnect(true);
+	});
+
+	test("enqueue before the reconnect timer shares its connection with the consumers", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		const connection2 = createMockConnection(channel2);
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockResolvedValueOnce(connection2);
+
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 1 });
+		await provider.dequeue("q-old", { handler: async () => {} });
+		connection1.emit("close");
+
+		await provider.enqueue("q-old", { data: {} });
+		await provider.dequeue("q-new", { handler: async () => {} });
+		await vi.advanceTimersByTimeAsync(1100);
+
+		expect(mockConnect).toHaveBeenCalledTimes(2);
+		const queues = (channel2.consume as Mock).mock.calls.map(([q]) => q);
+		expect(queues.sort()).toEqual(["q-new", "q-old"]);
+
+		await provider.disconnect();
+	});
+
+	test("a reconnect that cannot start a consumer closes its connection and tries again", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		(channel2.consume as Mock).mockRejectedValue(new Error("no leader"));
+		const connection2 = createMockConnection(channel2);
+		(connection2.close as Mock).mockRejectedValue(new Error("closed"));
+		const channel3 = createMockChannel();
+		const connection3 = createMockConnection(channel3);
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockResolvedValueOnce(connection2)
+			.mockResolvedValueOnce(connection3);
+
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 1 });
+		await provider.dequeue("q", { handler: async () => {} });
+		connection1.emit("close");
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(connection2.close).toHaveBeenCalledTimes(1);
+
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(channel3.consume).toHaveBeenCalledTimes(1);
+
+		// The late close event of the old connection must not affect the new one.
+		connection2.emit("close");
+		await provider.enqueue("q", { data: {} });
+		expect(channel3.sendToQueue).toHaveBeenCalledTimes(1);
+		expect(mockConnect).toHaveBeenCalledTimes(3);
+
+		await provider.disconnect();
+	});
+
+	test("connect closes a connection that cannot open a channel", async () => {
+		const connection = createMockConnection(createMockChannel());
+		(connection.createConfirmChannel as Mock).mockImplementation(async () => {
+			connection.emit("error", new Error("node stops"));
+			throw new Error("no channel");
+		});
+		mockConnect.mockResolvedValue(connection);
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 0 });
+
+		await expect(provider.connect()).rejects.toThrow("no channel");
+
+		expect(connection.close).toHaveBeenCalledTimes(1);
+	});
+
+	test("disconnect during a reconnect stops the reconnect loop", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		let failConsume!: (error: Error) => void;
+		(channel2.consume as Mock).mockReturnValue(
+			new Promise((_resolve, reject) => {
+				failConsume = reject;
+			}),
+		);
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockResolvedValueOnce(createMockConnection(channel2));
+
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 1 });
+		await provider.dequeue("q", { handler: async () => {} });
+		connection1.emit("close");
+		await vi.advanceTimersByTimeAsync(1100);
+		await provider.disconnect();
+		failConsume(new Error("channel closed"));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("forced disconnect closes the connection", async () => {
+		const connection = createMockConnection(createMockChannel());
+		mockConnect.mockResolvedValue(connection);
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 0 });
+		await provider.connect();
+
+		await provider.disconnect(true);
+
+		expect(connection.close).toHaveBeenCalledTimes(1);
+	});
+
+	test("a dequeue during a reconnect starts only one consumer", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		let open!: (connection: ChannelModel) => void;
+		mockConnect.mockResolvedValueOnce(connection1).mockReturnValueOnce(
+			new Promise((resolve) => {
+				open = resolve;
+			}),
+		);
+
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 1 });
+		await provider.connect();
+		connection1.emit("close");
+		await vi.advanceTimersByTimeAsync(1100);
+		const dequeued = provider.dequeue("q", { handler: async () => {} });
+		open(createMockConnection(channel2));
+		await dequeued;
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(channel2.consume).toHaveBeenCalledTimes(1);
+
+		await provider.disconnect();
+	});
+
+	test("starts the consumer again when the connection closes during its setup", async () => {
+		vi.useFakeTimers();
+		const channel1 = createMockChannel();
+		const connection1 = createMockConnection(channel1);
+		(channel1.consume as Mock).mockImplementation(async () => {
+			connection1.emit("close");
+			return { consumerTag: "ctag-old" };
+		});
+		const channel2 = createMockChannel();
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockResolvedValueOnce(createMockConnection(channel2));
+
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 1 });
+		await provider.dequeue("q", { handler: async () => {} });
+		await vi.advanceTimersByTimeAsync(1100);
+
+		expect(channel2.consume).toHaveBeenCalledTimes(1);
+
+		await provider.disconnect();
+	});
+
+	test("forced disconnect does not wait for a connection attempt, but closes its connection", async () => {
+		const connection = createMockConnection(createMockChannel());
+		let open!: (connection: ChannelModel) => void;
+		mockConnect.mockReturnValue(
+			new Promise((resolve) => {
+				open = resolve;
+			}),
+		);
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 0 });
+		const connected = provider.connect();
+
+		await provider.disconnect(true);
+		expect(connection.close).not.toHaveBeenCalled();
+
+		open(connection);
+		await connected;
+		await vi.waitFor(() => expect(connection.close).toHaveBeenCalledTimes(1));
+	});
+
+	describe("deliveries", () => {
+		async function consume(
+			options: ConstructorParameters<typeof RabbitMqTaskProvider>[0],
+			handler: Parameters<RabbitMqTaskProvider["dequeue"]>[1]["handler"],
+		) {
+			const channel = createMockChannel();
+			const connection = createMockConnection(channel);
+			mockConnect.mockResolvedValue(connection);
+			const provider = new RabbitMqTaskProvider({
+				reconnectTimeInSeconds: 0,
+				...options,
+			});
+			await provider.dequeue("q", { handler });
+			const deliver = (channel.consume as Mock).mock.calls[0][1] as (
+				message: unknown,
+			) => Promise<void>;
+			return { channel, connection, provider, deliver };
+		}
+
+		const message = (headers?: Record<string, unknown>) => ({
+			content: Buffer.from(JSON.stringify({ id: "t1", data: {} })),
+			properties: { headers },
+			fields: {},
+		});
+
+		test("a task that fails after the channel closes does not crash the consumer", async () => {
+			const { channel, provider, deliver } = await consume({}, async () => {
+				throw new Error("handler failed");
+			});
+			(channel.nack as Mock).mockImplementation(() => {
+				throw new Error("Channel closed");
+			});
+
+			await expect(deliver(message())).resolves.toBeUndefined();
+
+			await provider.disconnect();
+		});
+
+		test("a task that cannot be sent again does not crash a provider without an error listener", async () => {
+			const { channel, provider, deliver } = await consume({}, async () => {
+				throw new Error("handler failed");
+			});
+			(channel.sendToQueue as Mock).mockImplementation(() => {
+				throw new Error("Channel closed");
+			});
+			const delivery = message();
+
+			await expect(deliver(delivery)).resolves.toBeUndefined();
+			expect(channel.nack).toHaveBeenCalledWith(delivery, false, true);
+
+			await provider.disconnect();
+		});
+
+		test("a task that fails after its connection closes is not sent again", async () => {
+			const { channel, connection, provider, deliver } = await consume(
+				{},
+				async () => {
+					connection.emit("close");
+					const channel2 = createMockChannel();
+					channel2.sendToQueue = channel.sendToQueue;
+					mockConnect.mockResolvedValue(createMockConnection(channel2));
+					await provider.connect();
+					throw new Error("handler failed");
+				},
+			);
+
+			await deliver(message());
+
+			// The broker delivers the original message again.
+			expect(channel.sendToQueue).not.toHaveBeenCalled();
+
+			await provider.disconnect();
+		});
+
+		test("a task that used all its attempts in lost connections goes to the dead-letter queue", async () => {
+			const handler = vi.fn();
+			const { channel, provider, deliver } = await consume(
+				{ retries: 3 },
+				handler,
+			);
+			const delivery = message({ "x-delivery-count": 3 });
+
+			await deliver(delivery);
+			expect((channel.sendToQueue as Mock).mock.calls[0][0]).toBe(
+				"q:dead-letter",
+			);
+			expect(channel.nack).toHaveBeenLastCalledWith(delivery, false, false);
+
+			// Without a copy in the dead-letter queue, the broker must keep the task.
+			(channel.sendToQueue as Mock).mockImplementation(() => {
+				throw new Error("Channel closed");
+			});
+			await deliver(delivery);
+			expect(channel.nack).toHaveBeenLastCalledWith(delivery, false, true);
+			expect(handler).not.toHaveBeenCalled();
+
+			await provider.disconnect();
+		});
+
+		test("a settled task does not keep its attempt count when a queue has two handlers", async () => {
+			const attempts: number[] = [];
+			const { provider, deliver } = await consume({}, async (_task, ctx) => {
+				attempts.push(ctx.metadata.attempt);
+			});
+			await provider.dequeue("q", { handler: async () => {} });
+
+			await deliver(message());
+			await deliver(message());
+
+			expect(attempts).toEqual([1, 1]);
+
+			await provider.disconnect();
+		});
+
+		test("the attempt count continues from the message and stops at maxRetries", async () => {
+			const attempts: number[] = [];
+			const { channel, provider, deliver } = await consume(
+				{ retries: 4 },
+				async (_task, ctx) => {
+					attempts.push(ctx.metadata.attempt);
+					await ctx.reject();
+				},
+			);
+			const sent = () => {
+				const [queue, content, options] = (channel.sendToQueue as Mock).mock
+					.lastCall as [string, Buffer, { headers?: object }];
+				return { queue, body: JSON.parse(`${content}`), ...options };
+			};
+
+			// A different provider made one attempt before this delivery.
+			await deliver(message({ "x-qified-attempts": 1 }));
+			expect(sent()).toMatchObject({
+				queue: "q",
+				headers: { "x-qified-attempts": 2 },
+			});
+
+			// A lost connection stopped one delivery of the new message.
+			await deliver(message({ "x-qified-attempts": 2, "x-delivery-count": 1 }));
+
+			expect(attempts).toEqual([2, 4]);
+			// A task from the dead-letter queue must start with all its attempts.
+			expect(sent()).toEqual({
+				queue: "q:dead-letter",
+				body: { id: "t1", data: {} },
+				persistent: true,
+			});
+
+			await provider.disconnect();
+		});
+	});
+});
+
+describe("RabbitMqClusterTaskProvider (node failures)", () => {
+	const uris = ["amqp://node1", "amqp://node2?heartbeat=30"];
+	const hosts = () =>
+		mockConnect.mock.calls.map(([uri]) => new URL(uri as string).hostname);
+
+	test("connects to the next node when the first node is down", async () => {
+		mockConnect
+			.mockRejectedValueOnce(new Error("ECONNREFUSED"))
+			.mockResolvedValueOnce(createMockConnection(createMockChannel()));
+
+		const provider = new RabbitMqClusterTaskProvider({ uris });
+		await provider.connect();
+
+		expect(mockConnect.mock.calls).toEqual([
+			["amqp://node1?heartbeat=10", { timeout: 10_000 }],
+			["amqp://node2?heartbeat=30", { timeout: 10_000 }],
+		]);
+
+		await provider.disconnect();
+	});
+
+	test("rejects when all nodes are down and connects when a node returns", async () => {
+		const refused = new Error("ECONNREFUSED");
+		mockConnect.mockRejectedValue(refused);
+		const provider = new RabbitMqClusterTaskProvider({ uris });
+
+		await expect(provider.connect()).rejects.toMatchObject({
+			message: "TaskProvider failed to connect to a cluster node",
+			cause: refused,
+		});
+
+		mockConnect.mockResolvedValue(createMockConnection(createMockChannel()));
+		await expect(provider.connect()).resolves.toBeUndefined();
+
+		await provider.disconnect();
+	});
+
+	test("starts the consumers on the next node after a node stops", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockRejectedValueOnce(new Error("ECONNREFUSED"))
+			.mockResolvedValueOnce(createMockConnection(channel2));
+
+		const provider = new RabbitMqClusterTaskProvider({
+			uris,
+			reconnectTimeInSeconds: 1,
+		});
+		await provider.dequeue("q", { handler: async () => {} });
+		connection1.emit("close");
+		await vi.advanceTimersByTimeAsync(1100);
+
+		expect(hosts()).toEqual(["node1", "node1", "node2"]);
+		expect(channel2.consume).toHaveBeenCalledTimes(1);
+		// Quorum queues keep the tasks when their node stops. Without a limit of
+		// -1, RabbitMQ deletes a task after 20 failed deliveries.
+		const quorumQueue = {
+			durable: true,
+			arguments: { "x-queue-type": "quorum", "x-delivery-limit": -1 },
+		};
+		expect((channel2.assertQueue as Mock).mock.calls).toEqual([
+			["q", quorumQueue],
+			["q:dead-letter", quorumQueue],
+		]);
+
+		await provider.disconnect();
+	});
+
+	test("does not try the next node after a disconnect", async () => {
+		let fail!: (error: Error) => void;
+		mockConnect.mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				fail = reject;
+			}),
+		);
+		const provider = new RabbitMqClusterTaskProvider({ uris });
+		const connected = provider.connect();
+		const disconnected = provider.disconnect();
+		fail(new Error("connect ETIMEDOUT"));
+
+		await expect(connected).rejects.toThrow(
+			"TaskProvider has been disconnected",
+		);
+		await disconnected;
+		expect(hosts()).toEqual(["node1"]);
+	});
+
+	test("uses assertQueueOptions for the task queue", async () => {
+		const channel = createMockChannel();
+		mockConnect.mockResolvedValue(createMockConnection(channel));
+		const assertQueueOptions = { durable: true, maxLength: 10 };
+		const provider = new RabbitMqClusterTaskProvider({
+			uris,
+			assertQueueOptions,
+		});
+
+		await provider.enqueue("q", { data: {} });
+
+		expect(channel.assertQueue).toHaveBeenCalledWith("q", assertQueueOptions);
+
+		await provider.disconnect();
 	});
 });

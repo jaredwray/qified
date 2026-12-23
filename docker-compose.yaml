@@ -25,6 +25,11 @@ services:
       - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     networks:
       - rabbit-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
 
   redRMQ:
     image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
@@ -42,8 +47,14 @@ services:
       - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     networks:
       - rabbit-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
     depends_on:
-      - greyRMQ
+      greyRMQ:
+        condition: service_healthy
 
   brownRMQ:
     image: rabbitmq:4.4.1-management@sha256:73dca939cbad888a3111f3db20800f1d30d6c66cae55339423bbfa4e7a425fb7
@@ -61,8 +72,14 @@ services:
       - ./packages/rabbitmq/test/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     networks:
       - rabbit-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
     depends_on:
-      - greyRMQ
+      greyRMQ:
+        condition: service_healthy
 
   redis:
     image: redis:8.12.2@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030

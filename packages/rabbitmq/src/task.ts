@@ -1,7 +1,5 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import type { AmqpConnectionManager, Channel } from "amqp-connection-manager";
-import amqpConnectionManager from "amqp-connection-manager";
 import {
 	type ChannelModel,
 	type ConfirmChannel,
@@ -18,14 +16,6 @@ import type {
 	TaskProviderOptions,
 } from "qified";
 
-export type AttemptedTask = Task & {
-	/**
-	 * Attempts made for the task
-	 * @type {number}
-	 */
-	attempts: number;
-};
-
 /**
  * Configuration options for the RabbitMQ task provider.
  */
@@ -36,12 +26,18 @@ export type RabbitMqTaskProviderOptions = TaskProviderOptions & {
 	id?: string;
 	/** Time in seconds to wait before reconnecting. Set to 0 to disable. Defaults to 5 */
 	reconnectTimeInSeconds?: number;
-	/** Multi-node RabbitMQ cluster URIs */
+	/** Options for the declaration of each task queue. Defaults to `{ durable: true }` */
 	assertQueueOptions?: Options.AssertQueue;
 };
 
-export type RabbitMqClusterTaskProviderOptions = RabbitMqTaskProviderOptions & {
-	/** Multi-node RabbitMQ cluster URIs */
+/**
+ * Configuration options for the RabbitMQ cluster task provider.
+ */
+export type RabbitMqClusterTaskProviderOptions = Omit<
+	RabbitMqTaskProviderOptions,
+	"uri"
+> & {
+	/** Connection URIs of the cluster nodes. The provider tries them in order. */
 	uris: string[];
 };
 
@@ -60,6 +56,15 @@ export const defaultRetries = 3;
 /** Default reconnect time in seconds */
 export const defaultReconnectTimeInSeconds = 5;
 
+/** Message header that holds the number of attempts before this delivery */
+const attemptsHeader = "x-qified-attempts";
+
+/** Time in milliseconds to wait for one cluster node before the next node */
+const clusterConnectTimeout = 10_000;
+
+/** Heartbeat in seconds that finds a cluster node that stops without a close */
+const clusterHeartbeatInSeconds = 10;
+
 /**
  * RabbitMQ-based task provider for Qified.
  * Uses RabbitMQ queues for reliable task queue processing
@@ -67,37 +72,44 @@ export const defaultReconnectTimeInSeconds = 5;
  * Extends Hookified to emit events for errors and other lifecycle events.
  */
 export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
-	protected _id: string;
-	protected _timeout: number;
-	protected _retries: number;
-	protected _taskHandlers: Map<string, TaskHandler[]>;
-	protected _useQuorumQueues: boolean | null = false;
-	protected _assertQueueOptions: Options.AssertQueue;
+	private _id: string;
+	private _timeout: number;
+	private _retries: number;
+	private _taskHandlers: Map<string, TaskHandler[]>;
 
-	protected _connection: ChannelModel | AmqpConnectionManager | undefined;
-	protected _channel: ConfirmChannel | undefined;
-	protected _uri: string;
-	protected _reconnectTimeInSeconds: number;
-	protected _reconnecting = false;
-	protected _closing = false;
-	protected _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-	protected _connectionPromise: Promise<void> | null = null;
+	private _connection: ChannelModel | undefined;
+	private _channel: ConfirmChannel | undefined;
+	private _uri: string;
+	private _reconnectTimeInSeconds: number;
+	private _reconnecting = false;
+	private _closing = false;
+	private _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	private _connectionPromise: Promise<void> | null = null;
+	private readonly _assertQueueOptions: Options.AssertQueue;
+	protected _deadLetterQueueOptions: Options.AssertQueue = { durable: true };
 
 	protected _active = true;
-	protected readonly _consumerTags: Map<string, string> = new Map();
+	private readonly _consumerTags: Map<string, string> = new Map();
+
+	// Track consumers that are not ready yet: queue -> setup
+	private readonly _consumerSetups: Map<string, Promise<void>> = new Map();
+
+	// In-memory tracking for attempt counts: taskId -> count
+	private readonly _attemptCounts: Map<string, number> = new Map();
 
 	// Track queue -> set of taskIds for cleanup
-	protected readonly _queueTaskIds: Map<string, Set<string>> = new Map();
+	private readonly _queueTaskIds: Map<string, Set<string>> = new Map();
 
 	// Track currently processing tasks: queue -> set of taskIds
-	protected readonly _processingTasks: Map<string, Set<string>> = new Map();
+	private readonly _processingTasks: Map<string, Set<string>> = new Map();
 
 	/**
 	 * Creates a new RabbitMQ task provider instance.
 	 * @param options Configuration options for the provider
 	 */
 	constructor(options: RabbitMqTaskProviderOptions = {}) {
-		super();
+		// An "error" event without a listener must not stop the process.
+		super({ throwOnEmptyListeners: false });
 		this._uri = options.uri ?? defaultRabbitMqTaskUri;
 		this._id = options.id ?? defaultRabbitMqTaskId;
 		this._timeout = options.timeout ?? defaultTimeout;
@@ -165,6 +177,13 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	}
 
 	/**
+	 * Opens the AMQP connection that connect() uses.
+	 */
+	protected async _openConnection(): Promise<ChannelModel> {
+		return connect(this._uri);
+	}
+
+	/**
 	 * Connects to RabbitMQ. Can be called explicitly or will be called automatically on first use.
 	 */
 	async connect(): Promise<void> {
@@ -178,9 +197,8 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		if (!this._connectionPromise) {
 			this._connectionPromise = (async () => {
 				try {
-					const connection = await connect(this._uri);
+					const connection = await this._openConnection();
 					this._connection = connection;
-					this._channel = await connection.createConfirmChannel();
 
 					connection.on("error", () => {
 						// Connection error emitted — connection is already closing/closed.
@@ -188,8 +206,17 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 					});
 
 					connection.on("close", () => {
+						// A connection that is no longer current must not clear
+						// the state of its replacement.
+						if (this._connection !== connection) {
+							return;
+						}
+
 						this._channel = undefined;
 						this._connection = undefined;
+						// The consumers stopped with the connection.
+						this._consumerTags.clear();
+						this._consumerSetups.clear();
 						// Drop the cached promise so the next connect() opens a fresh
 						// connection instead of returning the already-resolved promise
 						// from the dead connection.
@@ -198,8 +225,10 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 							this._scheduleReconnect();
 						}
 					});
+
+					this._channel = await connection.createConfirmChannel();
 				} catch (error) {
-					this._connectionPromise = null;
+					this._dropConnection();
 					throw error;
 				}
 			})();
@@ -209,9 +238,24 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	}
 
 	/**
+	 * Closes a connection that the provider cannot use and clears its state.
+	 */
+	private _dropConnection(): void {
+		const connection = this._connection;
+		this._channel = undefined;
+		this._connection = undefined;
+		this._connectionPromise = null;
+		this._consumerTags.clear();
+		this._consumerSetups.clear();
+		connection?.close().catch(() => {
+			// The connection is already closed.
+		});
+	}
+
+	/**
 	 * Returns the connected channel, connecting if necessary.
 	 */
-	protected async getChannel(): Promise<Channel> {
+	private async getChannel(): Promise<ConfirmChannel> {
 		if (!this._connection || !this._channel) {
 			await this.connect();
 		}
@@ -223,15 +267,19 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	/**
 	 * Schedules a reconnection attempt after the configured delay.
 	 */
-	protected _scheduleReconnect(): void {
+	private _scheduleReconnect(): void {
 		if (
 			this._reconnectTimeInSeconds <= 0 ||
 			this._reconnecting ||
-			this._closing
+			this._closing ||
+			!this._active
 		) {
 			return;
 		}
 
+		// An enqueue can reconnect before the timer fires, and that connection
+		// can also close. Keep only one timer.
+		clearTimeout(this._reconnectTimer);
 		this._reconnectTimer = setTimeout(async () => {
 			this._reconnectTimer = undefined;
 			await this._attemptReconnect();
@@ -241,7 +289,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	/**
 	 * Attempts to reconnect to RabbitMQ and re-establish all consumers.
 	 */
-	protected async _attemptReconnect(): Promise<void> {
+	private async _attemptReconnect(): Promise<void> {
 		if (this._reconnecting || this._closing) {
 			return;
 		}
@@ -249,8 +297,8 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		this._reconnecting = true;
 		let failed = false;
 		try {
-			// Reset connection promise so connect() creates a new one
-			this._connectionPromise = null;
+			// The close handler cleared the promise. If an enqueue or a dequeue
+			// connected again before this timer, use that connection.
 			await this.connect();
 
 			// biome-ignore lint/style/noNonNullAssertion: channel is set by connect
@@ -259,13 +307,10 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 			// Re-establish consumers for all queues with handlers
 			const queues = [...this._taskHandlers.keys()];
 			for (const queue of queues) {
-				this._consumerTags.delete(queue);
-				await this._setupConsumer(channel, queue);
+				await this._ensureConsumer(channel, queue);
 			}
 		} catch {
-			this._channel = undefined;
-			this._connection = undefined;
-			this._connectionPromise = null;
+			this._dropConnection();
 			failed = true;
 		} finally {
 			this._reconnecting = false;
@@ -279,14 +324,18 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	/**
 	 * Generates a globally unique task ID.
 	 */
-	protected generateTaskId(): string {
+	private generateTaskId(): string {
 		return `task-${randomUUID()}`;
 	}
 
 	/**
 	 * Publishes a task to a RabbitMQ queue.
 	 */
-	protected async publishTask(queue: string, task: Task): Promise<void> {
+	private async publishTask(
+		queue: string,
+		task: Task,
+		attempts = 0,
+	): Promise<void> {
 		const channel = await this.getChannel();
 		await channel.assertQueue(queue, this._assertQueueOptions);
 
@@ -301,7 +350,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 			channel.sendToQueue(
 				queue,
 				Buffer.from(JSON.stringify(task)),
-				{ persistent: true },
+				{ persistent: true, headers: { [attemptsHeader]: attempts } },
 				(error) => {
 					if (error) {
 						reject(error);
@@ -316,10 +365,10 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	/**
 	 * Moves a task to the dead-letter queue.
 	 */
-	protected async moveToDeadLetter(queue: string, task: Task): Promise<void> {
+	private async moveToDeadLetter(queue: string, task: Task): Promise<void> {
 		const channel = await this.getChannel();
 		const dlqName = `${queue}:dead-letter`;
-		await channel.assertQueue(dlqName, { durable: true });
+		await channel.assertQueue(dlqName, this._deadLetterQueueOptions);
 		await new Promise<void>((resolve, reject) => {
 			channel.sendToQueue(
 				dlqName,
@@ -336,29 +385,59 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		});
 
 		// Clean up in-memory tracking
+		this._attemptCounts.delete(task.id);
 		this._queueTaskIds.get(queue)?.delete(task.id);
 	}
 
 	/**
 	 * Cleans up in-memory tracking for a task after acknowledgment.
 	 */
-	protected cleanupTask(queue: string, taskId: string): void {
+	private cleanupTask(queue: string, taskId: string): void {
+		this._attemptCounts.delete(taskId);
 		this._queueTaskIds.get(queue)?.delete(taskId);
+	}
+
+	/**
+	 * Starts the consumer of a queue if it does not have one. A dequeue and a
+	 * reconnect can call this at the same time, and they share one setup.
+	 */
+	private async _ensureConsumer(
+		channel: ConfirmChannel,
+		queue: string,
+	): Promise<void> {
+		if (this._consumerTags.has(queue)) {
+			return;
+		}
+
+		let setup = this._consumerSetups.get(queue);
+		if (!setup) {
+			setup = this._setupConsumer(channel, queue);
+			this._consumerSetups.set(queue, setup);
+		}
+
+		try {
+			await setup;
+		} finally {
+			// A new connection can start a different setup. Do not remove it.
+			if (this._consumerSetups.get(queue) === setup) {
+				this._consumerSetups.delete(queue);
+			}
+		}
 	}
 
 	/**
 	 * Sets up a RabbitMQ consumer for a task queue.
 	 */
-	protected async _setupConsumer(
-		channel: Channel,
+	private async _setupConsumer(
+		channel: ConfirmChannel,
 		queue: string,
 	): Promise<void> {
 		await channel.assertQueue(queue, this._assertQueueOptions);
-		await channel.assertQueue(`${queue}:dead-letter`, { durable: true });
-
-		if ("prefetch" in channel && typeof channel.prefetch === "function") {
-			await channel.prefetch(1);
-		}
+		await channel.assertQueue(
+			`${queue}:dead-letter`,
+			this._deadLetterQueueOptions,
+		);
+		await channel.prefetch(1);
 
 		const { consumerTag } = await channel.consume(
 			queue,
@@ -373,7 +452,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 					return;
 				}
 
-				let task: AttemptedTask | undefined;
+				let task: Task | undefined;
 				try {
 					const value: unknown = JSON.parse(message_.content.toString());
 					if (
@@ -381,7 +460,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 						value !== null &&
 						typeof (value as Task).id === "string"
 					) {
-						task = value as AttemptedTask;
+						task = value as Task;
 					}
 				} catch {
 					// The check below rejects a payload that is not JSON.
@@ -420,20 +499,49 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 				const nackAmqp = (requeue: boolean) => {
 					if (!amqpHandled) {
 						amqpHandled = true;
-						channel.nack(message_, false, requeue);
+						try {
+							channel.nack(message_, false, requeue);
+						} catch {
+							// The channel closed. The broker delivers the message again.
+						}
 					}
 				};
 				const isAmqpHandled = () => amqpHandled;
 
-				for (const handler of handlers) {
-					await this.processTask(
-						queue,
-						task,
-						handler,
-						ackAmqp,
-						nackAmqp,
-						isAmqpHandled,
-					);
+				// The message carries the count, because a different provider can
+				// receive the next delivery. A quorum queue also counts the
+				// deliveries that a lost connection stopped.
+				const headers = message_.properties.headers ?? {};
+				const priorAttempts =
+					Number(headers[attemptsHeader] ?? 0) +
+					Number(headers["x-delivery-count"] ?? 0);
+
+				const maxRetries = task.maxRetries ?? this._retries;
+				if (priorAttempts >= Math.max(1, maxRetries)) {
+					// The task used all its attempts, but no handler rejected it. This
+					// occurs when the task stops its process. Do not run it again.
+					let moved = false;
+					try {
+						await this.moveToDeadLetter(queue, task);
+						moved = true;
+					} catch (error) {
+						this.emit("error", error);
+					}
+
+					nackAmqp(!moved);
+				} else {
+					for (const handler of handlers) {
+						await this.processTask(
+							queue,
+							task,
+							handler,
+							ackAmqp,
+							nackAmqp,
+							isAmqpHandled,
+							() => this._channel === channel,
+							priorAttempts,
+						);
+					}
 				}
 
 				// Remove from processing
@@ -442,25 +550,36 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 			{ noAck: false },
 		);
 
-		this._consumerTags.set(queue, consumerTag);
+		// The connection can close at the same time as the reply. Do not keep a
+		// tag that stops the reconnect from starting this consumer.
+		if (this._channel === channel) {
+			this._consumerTags.set(queue, consumerTag);
+		}
 	}
 
 	/**
 	 * Processes a single task with a handler.
 	 */
-	protected async processTask(
+	private async processTask(
 		queue: string,
-		task: AttemptedTask,
+		task: Task,
 		handler: TaskHandler,
 		ackAmqp: () => void,
 		nackAmqp: (requeue: boolean) => void,
 		isAmqpHandled: () => boolean,
+		isChannelCurrent: () => boolean,
+		priorAttempts: number,
 	): Promise<void> {
 		const maxRetries = task.maxRetries ?? this._retries;
 		const timeout = task.timeout ?? this._timeout;
 
 		// Increment attempt count
-		const currentAttempt = (task.attempts ?? 0) + 1;
+		const currentAttempt =
+			Math.max(this._attemptCounts.get(task.id) ?? 0, priorAttempts) + 1;
+		// If a prior handler settled the delivery, no later step removes the count.
+		if (!isAmqpHandled()) {
+			this._attemptCounts.set(task.id, currentAttempt);
+		}
 
 		let acknowledged = false;
 		let rejected = false;
@@ -490,11 +609,19 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 				}
 
 				rejected = true;
+
+				// The broker returned the message to the queue when the connection
+				// closed. A new copy would duplicate the task.
+				if (!isChannelCurrent()) {
+					return;
+				}
+
 				let republished = false;
 				try {
 					if (requeue && currentAttempt < maxRetries) {
-						task.attempts = currentAttempt;
-						await this.publishTask(queue, task);
+						await this.publishTask(queue, task, currentAttempt);
+						// The new message now holds the count.
+						this._attemptCounts.delete(task.id);
 					} else {
 						await this.moveToDeadLetter(queue, task);
 					}
@@ -615,7 +742,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		// Set up consumer if not already
 		if (!this._consumerTags.has(queue)) {
 			const channel = await this.getChannel();
-			await this._setupConsumer(channel, queue);
+			await this._ensureConsumer(channel, queue);
 		}
 	}
 
@@ -657,7 +784,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 
 	/**
 	 * Disconnects and cleans up the provider.
-	 * @param force If true, skips graceful close. Defaults to false.
+	 * @param force If true, does not wait for the connection to open or close. Defaults to false.
 	 */
 	public async disconnect(force = false): Promise<void> {
 		this._active = false;
@@ -673,15 +800,26 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		// connection it opens — otherwise it would complete after disconnect()
 		// returns and leak a live connection.
 		if (this._connectionPromise) {
-			try {
-				await this._connectionPromise;
-			} catch {
-				// Connect rejected — nothing to close.
+			if (force) {
+				// Do not wait. Close the connection when it opens.
+				this._connectionPromise.then(
+					() => this._dropConnection(),
+					() => {
+						// Connect rejected — nothing to close.
+					},
+				);
+			} else {
+				try {
+					await this._connectionPromise;
+				} catch {
+					// Connect rejected — nothing to close.
+				}
 			}
 		}
 
 		// Clear handlers and in-memory state
 		this._taskHandlers.clear();
+		this._attemptCounts.clear();
 		this._queueTaskIds.clear();
 		this._processingTasks.clear();
 
@@ -711,15 +849,16 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		}
 
 		if (this._connection) {
-			if (!force) {
-				try {
-					await this._connection.close();
-				} catch {
-					/* ignore */
-				}
-			}
-
+			const closed = this._connection.close().catch(() => {
+				/* ignore */
+			});
 			this._connection = undefined;
+
+			// Without a close, the broker continues to deliver tasks to a forced
+			// disconnect. Start the close, but do not wait for it.
+			if (!force) {
+				await closed;
+			}
 		}
 
 		this._connectionPromise = null;
@@ -734,7 +873,7 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 	public async getDeadLetterTasks(queue: string): Promise<Task[]> {
 		const channel = await this.getChannel();
 		const dlqName = `${queue}:dead-letter`;
-		await channel.assertQueue(dlqName, { durable: true });
+		await channel.assertQueue(dlqName, this._deadLetterQueueOptions);
 
 		const tasks: Task[] = [];
 		const messages: import("amqplib").GetMessage[] = [];
@@ -792,9 +931,10 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		let deadLetter = 0;
 		try {
 			const channel = await this.getChannel();
-			const dlqInfo = await channel.assertQueue(`${queue}:dead-letter`, {
-				durable: true,
-			});
+			const dlqInfo = await channel.assertQueue(
+				`${queue}:dead-letter`,
+				this._deadLetterQueueOptions,
+			);
 			deadLetter = dlqInfo.messageCount;
 		} catch {
 			/* v8 ignore next -- @preserve */
@@ -822,7 +962,10 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		await channel.assertQueue(queue, this._assertQueueOptions);
 		await channel.purgeQueue(queue);
 
-		await channel.assertQueue(`${queue}:dead-letter`, { durable: true });
+		await channel.assertQueue(
+			`${queue}:dead-letter`,
+			this._deadLetterQueueOptions,
+		);
 		await channel.purgeQueue(`${queue}:dead-letter`);
 
 		this._processingTasks.delete(queue);
@@ -830,74 +973,79 @@ export class RabbitMqTaskProvider extends Hookified implements TaskProvider {
 		// Clear task data for this queue
 		const taskIds = this._queueTaskIds.get(queue);
 		if (taskIds) {
+			for (const taskId of taskIds) {
+				this._attemptCounts.delete(taskId);
+			}
+
 			this._queueTaskIds.delete(queue);
 		}
 	}
 }
 
+/**
+ * RabbitMQ task provider for a multi-node cluster.
+ * Connects to the first available node. When that node stops, the provider
+ * connects to the next available node and starts its consumers again.
+ * Uses quorum queues by default, so the tasks stay available after a node stops.
+ */
 export class RabbitMqClusterTaskProvider extends RabbitMqTaskProvider {
-	protected _uris: string[];
+	private readonly _uris: string[];
 
+	/**
+	 * Creates a new RabbitMQ cluster task provider instance.
+	 * @param options Configuration options for the provider
+	 */
 	constructor(options: RabbitMqClusterTaskProviderOptions) {
 		super({
-			assertQueueOptions: {
+			...options,
+			assertQueueOptions: options.assertQueueOptions ?? {
 				durable: true,
 				arguments: {
 					"x-queue-type": "quorum",
+					// The provider moves a task to the dead-letter queue after
+					// maxRetries. At its own limit, RabbitMQ deletes the task.
+					"x-delivery-limit": -1,
 				},
 			},
-			...options,
 		});
 		this._uris = options.uris;
+		this._deadLetterQueueOptions = {
+			durable: true,
+			arguments: {
+				"x-queue-type": "quorum",
+				// getDeadLetterTasks() returns each message to the queue. RabbitMQ 4.0
+				// to 4.2 counts each return and deletes the message at the limit.
+				"x-delivery-limit": -1,
+			},
+		};
 	}
 
-	async connect(): Promise<void> {
-		if (!this._active) {
-			// disconnect() sets _active=false permanently, so any later connect()
-			// would open a socket that enqueue/dequeue already refuse to use —
-			// a quiet connection leak. Rejecting here keeps the contract coherent.
-			throw new Error("TaskProvider has been disconnected");
-		}
+	/**
+	 * Opens a connection to the first cluster node that accepts it.
+	 */
+	protected override async _openConnection(): Promise<ChannelModel> {
+		let cause: unknown;
+		for (const uri of this._uris) {
+			if (!this._active) {
+				throw new Error("TaskProvider has been disconnected");
+			}
 
-		if (!this._connectionPromise) {
-			this._connectionPromise = new Promise((resolve, reject) => {
-				try {
-					this._connection = amqpConnectionManager.connect(this._uris);
-					this._connection.on("connect", ({ connection }) => {
-						this._connection?.createChannel({
-							setup: async (channel: ConfirmChannel) => {
-								this._channel = channel;
-								await this._channel.prefetch(1);
-								resolve();
-							},
-						});
-
-						connection.on("close", () => {
-							this._channel = undefined;
-							this._connection = undefined;
-							// Drop the cached promise so the next caller re-connects
-							// instead of resolving against the dead connection.
-							this._connectionPromise = null;
-							if (!this._closing) {
-								this._scheduleReconnect();
-							}
-						});
-					});
-
-					this._connection.on("connectFailed", () => {
-						reject(new Error("TaskProvider failed to connect"));
-					});
-
-					this._connection.on("error", (err) => {
-						reject(err);
-					});
-				} catch (error) {
-					this._connectionPromise = null;
-					reject(error);
+			try {
+				const url = new URL(uri);
+				if (!url.searchParams.has("heartbeat")) {
+					url.searchParams.set("heartbeat", `${clusterHeartbeatInSeconds}`);
 				}
-			});
+
+				return await connect(url.toString(), {
+					timeout: clusterConnectTimeout,
+				});
+			} catch (error) {
+				cause = error;
+			}
 		}
 
-		return this._connectionPromise;
+		throw new Error("TaskProvider failed to connect to a cluster node", {
+			cause,
+		});
 	}
 }

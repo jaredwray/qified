@@ -156,6 +156,7 @@ Configuration options for the RabbitMQ task provider. Extends `TaskProviderOptio
 - `timeout?`: Default timeout in milliseconds for task processing. Defaults to `30000`.
 - `retries?`: Default maximum retry attempts before a task is moved to the dead-letter queue. Defaults to `3`.
 - `reconnectTimeInSeconds?`: Time in seconds to wait before reconnecting after connection loss. Set to `0` to disable. Defaults to `5`.
+- `assertQueueOptions?`: Options for the declaration of each task queue. Defaults to `{ durable: true }`.
 
 ### RabbitMqTaskProvider
 
@@ -202,7 +203,7 @@ Removes a handler by id, or all handlers for the queue if no id is provided.
 
 #### disconnect(force?: boolean)
 
-Disconnects from RabbitMQ and cleans up all consumers, timers, and in-memory state. If `force` is `true`, skips graceful channel close.
+Disconnects from RabbitMQ and cleans up all consumers, timers, and in-memory state. If `force` is `true`, the provider does not wait for the connection to open or close.
 
 #### getDeadLetterTasks(queue: string)
 
@@ -220,38 +221,55 @@ Returns statistics for the given queue:
 
 Purges all tasks from the queue and its dead-letter queue, and clears all in-memory tracking state.
 
-### RabbitMqClusterTaskProvider and RabbitMqClusterMessageProvider
+### RabbitMqClusterTaskProviderOptions
 
-With multi-node RabbitMQ cluster:
+Configuration options for the RabbitMQ cluster task provider. It has the options of `RabbitMqTaskProviderOptions`, but `uris` replaces `uri`.
 
-```ts
-const uris = [
-        "amqp://user:password@localhost:5673",
-	    "amqp://user:password@localhost:5674",
-	    "amqp://user:password@localhost:5675",
-]
+- `uris`: Connection URIs of the cluster nodes. The provider tries them in order.
+- `assertQueueOptions?`: Options for the declaration of each task queue. Defaults to a durable quorum queue.
 
-const assertQueueOptions = {
-		durable: true,
-        arguments: {
-                "x-queue-type": "quorum"
-        }
-}
-```
+### RabbitMqClusterTaskProvider
+
+Extends `RabbitMqTaskProvider` for a multi-node cluster. This provider requires RabbitMQ 4.0 or later.
 
 ```ts
-import { RabbitMqTaskProvider } from "@qified/rabbitmq";
+import { RabbitMqClusterTaskProvider } from "@qified/rabbitmq";
 
-const taskProvider = new RabbitMqTaskProvider({ uris, assertQueueOptions });
+const taskProvider = new RabbitMqClusterTaskProvider({
+	uris: [
+		"amqp://user:password@node1:5672",
+		"amqp://user:password@node2:5672",
+		"amqp://user:password@node3:5672",
+	],
+});
 ```
+
+- The provider connects to the first node that is available.
+- If that node stops, the provider connects to an available node after `reconnectTimeInSeconds`. Then it starts its consumers again.
+- The provider waits a maximum of 10 seconds for each node.
+- The provider sets a heartbeat of 10 seconds. To change it, add `?heartbeat=<seconds>` to the URI.
+- The task queues and the dead-letter queues are quorum queues.
+- RabbitMQ cannot change the type or the arguments of a queue. If a different queue has the same name, delete it before you use this provider.
+- Each lost connection uses one attempt of the task that it stops. After the maximum number of attempts, the provider moves the task to the dead-letter queue.
+- The default task queue has no RabbitMQ delivery limit. If you set `assertQueueOptions`, also set `x-delivery-limit` to `-1`. At its limit, RabbitMQ deletes the task.
+
+A task can run more than one time if its node stops before the acknowledgment. Make sure that your handlers permit this.
+
+### RabbitMqClusterMessageProvider
+
+Extends `RabbitMqMessageProvider` for a multi-node cluster. The topic queues are durable quorum queues by default. To change this, set `assertQueueOptions`.
 
 ```ts
 import { RabbitMqClusterMessageProvider } from "@qified/rabbitmq";
 
-const messageProvider = new RabbitMqClusterMessageProvider({ uris, assertQueueOptions });
+const messageProvider = new RabbitMqClusterMessageProvider({
+	uris: [
+		"amqp://user:password@node1:5672",
+		"amqp://user:password@node2:5672",
+		"amqp://user:password@node3:5672",
+	],
+});
 ```
-
-Check the [tests](https://github.com/techntools/qified/tree/main/packages/rabbitmq/test) and [docker-compose.yml](https://github.com/techntools/qified/blob/main/docker-compose.yaml) for use in cluster deployment.
 
 ## Contributing
 
