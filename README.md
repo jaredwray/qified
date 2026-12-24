@@ -34,7 +34,16 @@ Qified is written in TypeScript and tests are written in `vitest`. To run the te
 3. `pnpm test:services:start` - This will start the services needed for testing (Redis, RabbitMQ, etc)
 4. `pnpm test` - This will run the tests
 
-To contribute follow the [Contributing Guidelines](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
+# How to Contribute
+
+[Open an issue](https://github.com/jaredwray/qified/issues/new/choose) to report a bug, request a feature, or suggest a documentation change.
+For bugs, include the package version, a small example, and the expected and actual results.
+
+Only maintainers and trusted collaborators can open pull requests.
+[Read why Jared changed how he accepts open source contributions](https://jaredwray.com/blog/open-source-contributions).
+
+See the [contribution guide](https://github.com/jaredwray/qified/blob/main/CONTRIBUTING.md) and [Code of Conduct](https://github.com/jaredwray/qified/blob/main/CODE_OF_CONDUCT.md).
+To report a vulnerability in private, follow the [security policy](https://github.com/jaredwray/qified/blob/main/SECURITY.md).
 
 # Publishing
 
