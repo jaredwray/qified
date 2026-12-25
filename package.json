@@ -12,7 +12,7 @@
     "test": "pnpm -r test && pnpm test:scripts",
     "test:ci": "pnpm -r test:ci && pnpm test:scripts",
     "test:scripts": "vitest run --config vitest.config.ts --coverage",
-    "test:services:start": "docker compose up -d",
+    "test:services:start": "docker compose up -d --wait",
     "test:services:stop": "docker compose down",
     "website:build": "docula build",
     "website:dev": "docula dev",
