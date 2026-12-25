@@ -259,6 +259,8 @@ A task can run more than one time if its node stops before the acknowledgment. M
 
 Extends `RabbitMqMessageProvider` for a multi-node cluster. The topic queues are durable quorum queues by default. To change this, set `assertQueueOptions`.
 
+The provider connects to the first node that is available. If that node stops, the provider connects to an available node after `reconnectTimeInSeconds`. Then it starts its subscriptions again.
+
 ```ts
 import { RabbitMqClusterMessageProvider } from "@qified/rabbitmq";
 

@@ -11,7 +11,10 @@ import {
 	test,
 	vi,
 } from "vitest";
-import { RabbitMqMessageProvider } from "../src/index.js";
+import {
+	RabbitMqClusterMessageProvider,
+	RabbitMqMessageProvider,
+} from "../src/index.js";
 
 // Mock amqplib
 vi.mock("amqplib", () => ({
@@ -39,6 +42,7 @@ function createMockChannel(): ConfirmChannel {
 		cancel: vi.fn().mockResolvedValue({}),
 		ack: vi.fn(),
 		nack: vi.fn(),
+		prefetch: vi.fn().mockResolvedValue(undefined),
 		close: vi.fn().mockResolvedValue(undefined),
 	} as unknown as ConfirmChannel;
 }
@@ -473,6 +477,105 @@ describe("RabbitMqMessageProvider (edge cases requiring mocks)", () => {
 
 		await vi.advanceTimersByTimeAsync(1500);
 		expect(mockConnect).toHaveBeenCalledTimes(2);
+
+		await provider.disconnect();
+	});
+});
+
+describe("RabbitMqClusterMessageProvider (node failures)", () => {
+	const uris = ["amqp://node1", "amqp://node2"];
+	const hosts = () =>
+		mockConnect.mock.calls.map(([uri]) => new URL(uri as string).hostname);
+
+	test("connects to the next node when the first node is down", async () => {
+		const channel = createMockChannel();
+		mockConnect
+			.mockRejectedValueOnce(new Error("ECONNREFUSED"))
+			.mockResolvedValueOnce(createMockConnection(channel));
+		const provider = new RabbitMqClusterMessageProvider({ uris });
+
+		await expect(provider.getClient()).resolves.toBe(channel);
+		expect(hosts()).toEqual(["node1", "node2"]);
+
+		await provider.disconnect();
+	});
+
+	test("rejects when all nodes are down and connects when a node returns", async () => {
+		const refused = new Error("ECONNREFUSED");
+		mockConnect.mockRejectedValue(refused);
+		const provider = new RabbitMqClusterMessageProvider({ uris });
+
+		await expect(provider.getClient()).rejects.toMatchObject({
+			message: "MessageProvider failed to connect to a cluster node",
+			cause: refused,
+		});
+
+		const channel = createMockChannel();
+		mockConnect.mockResolvedValue(createMockConnection(channel));
+		await expect(provider.getClient()).resolves.toBe(channel);
+
+		await provider.disconnect();
+	});
+
+	test("starts the subscriptions on the next node after a node stops", async () => {
+		vi.useFakeTimers();
+		const connection1 = createMockConnection(createMockChannel());
+		const channel2 = createMockChannel();
+		mockConnect
+			.mockResolvedValueOnce(connection1)
+			.mockRejectedValueOnce(new Error("ECONNREFUSED"))
+			.mockResolvedValueOnce(createMockConnection(channel2));
+		const provider = new RabbitMqClusterMessageProvider({
+			uris,
+			reconnectTimeInSeconds: 1,
+		});
+		await provider.subscribe("topic", { id: "h1", handler: async () => {} });
+
+		connection1.emit("close");
+		await vi.advanceTimersByTimeAsync(1100);
+
+		expect(hosts()).toEqual(["node1", "node1", "node2"]);
+		expect(channel2.assertQueue).toHaveBeenCalledWith("topic", {
+			durable: true,
+			arguments: { "x-queue-type": "quorum" },
+		});
+		expect(channel2.prefetch).toHaveBeenCalledWith(1);
+		expect(channel2.consume).toHaveBeenCalledTimes(1);
+
+		await provider.disconnect();
+	});
+
+	test("does not try the next node after a disconnect", async () => {
+		let fail!: (error: Error) => void;
+		mockConnect.mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				fail = reject;
+			}),
+		);
+		const provider = new RabbitMqClusterMessageProvider({ uris });
+		const connected = provider.getClient();
+		const disconnected = provider.disconnect();
+		fail(new Error("connect ETIMEDOUT"));
+
+		await expect(connected).rejects.toThrow(
+			"MessageProvider has been disconnected",
+		);
+		await disconnected;
+		expect(hosts()).toEqual(["node1"]);
+	});
+
+	test("connects to the new nodes after the uris change", async () => {
+		const channel2 = createMockChannel();
+		mockConnect
+			.mockResolvedValueOnce(createMockConnection(createMockChannel()))
+			.mockResolvedValueOnce(createMockConnection(channel2));
+		const provider = new RabbitMqClusterMessageProvider({ uris });
+		await provider.getClient();
+
+		provider.uris = ["amqp://node3"];
+
+		await expect(provider.getClient()).resolves.toBe(channel2);
+		expect(hosts()).toEqual(["node1", "node3"]);
 
 		await provider.disconnect();
 	});

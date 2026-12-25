@@ -981,6 +981,40 @@ describe("RabbitMqTaskProvider (edge cases requiring mocks)", () => {
 		await vi.waitFor(() => expect(connection.close).toHaveBeenCalledTimes(1));
 	});
 
+	test("forced disconnect ignores a connection attempt that fails later", async () => {
+		let fail!: (error: Error) => void;
+		mockConnect.mockReturnValue(
+			new Promise((_resolve, reject) => {
+				fail = reject;
+			}),
+		);
+		const unhandled = vi.fn();
+		process.on("unhandledRejection", unhandled);
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 0 });
+		const connected = provider.connect();
+
+		await provider.disconnect(true);
+		fail(new Error("ECONNREFUSED"));
+
+		await expect(connected).rejects.toThrow("ECONNREFUSED");
+		await new Promise((resolve) => setImmediate(resolve));
+		process.off("unhandledRejection", unhandled);
+		expect(unhandled).not.toHaveBeenCalled();
+	});
+
+	test("disconnect completes when the connection cannot close", async () => {
+		const connection = createMockConnection(createMockChannel());
+		(connection.close as Mock).mockRejectedValue(
+			new Error("Connection closed"),
+		);
+		mockConnect.mockResolvedValue(connection);
+		const provider = new RabbitMqTaskProvider({ reconnectTimeInSeconds: 0 });
+		await provider.connect();
+
+		await expect(provider.disconnect()).resolves.toBeUndefined();
+		expect(connection.close).toHaveBeenCalledTimes(1);
+	});
+
 	describe("deliveries", () => {
 		async function consume(
 			options: ConstructorParameters<typeof RabbitMqTaskProvider>[0],

@@ -37,7 +37,6 @@
   "author": "Jared Wray <me@jaredwray.com>",
   "license": "MIT",
   "dependencies": {
-    "amqp-connection-manager": "^5.0.1",
     "amqplib": "^2.4.3",
     "hookified": "^3.3.0"
   },

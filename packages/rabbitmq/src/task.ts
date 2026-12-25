@@ -15,6 +15,7 @@ import type {
 	TaskProvider,
 	TaskProviderOptions,
 } from "qified";
+import { connectToCluster } from "./cluster.js";
 
 /**
  * Configuration options for the RabbitMQ task provider.
@@ -58,12 +59,6 @@ export const defaultReconnectTimeInSeconds = 5;
 
 /** Message header that holds the number of attempts before this delivery */
 const attemptsHeader = "x-qified-attempts";
-
-/** Time in milliseconds to wait for one cluster node before the next node */
-const clusterConnectTimeout = 10_000;
-
-/** Heartbeat in seconds that finds a cluster node that stops without a close */
-const clusterHeartbeatInSeconds = 10;
 
 /**
  * RabbitMQ-based task provider for Qified.
@@ -1024,28 +1019,6 @@ export class RabbitMqClusterTaskProvider extends RabbitMqTaskProvider {
 	 * Opens a connection to the first cluster node that accepts it.
 	 */
 	protected override async _openConnection(): Promise<ChannelModel> {
-		let cause: unknown;
-		for (const uri of this._uris) {
-			if (!this._active) {
-				throw new Error("TaskProvider has been disconnected");
-			}
-
-			try {
-				const url = new URL(uri);
-				if (!url.searchParams.has("heartbeat")) {
-					url.searchParams.set("heartbeat", `${clusterHeartbeatInSeconds}`);
-				}
-
-				return await connect(url.toString(), {
-					timeout: clusterConnectTimeout,
-				});
-			} catch (error) {
-				cause = error;
-			}
-		}
-
-		throw new Error("TaskProvider failed to connect to a cluster node", {
-			cause,
-		});
+		return connectToCluster(this._uris, "TaskProvider", () => !this._active);
 	}
 }

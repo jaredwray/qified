@@ -351,10 +351,10 @@ describe("RabbitMqClusterMessageProvider", () => {
 		// Force connection close to trigger reconnection
 		received = undefined as Message | undefined;
 		const internal = provider as unknown as {
-			_connection: { connection: ChannelModel } | undefined;
+			_connection: ChannelModel | undefined;
 			_channel: unknown;
 		};
-		await internal._connection?.connection.close();
+		await internal._connection?.close();
 
 		// Poll until reconnection completes (channel is re-established)
 		const deadline = Date.now() + 8000;
@@ -384,9 +384,9 @@ describe("RabbitMqClusterMessageProvider", () => {
 
 		// Force connection close
 		const internal = provider as unknown as {
-			_connection: { connection: ChannelModel } | undefined;
+			_connection: ChannelModel | undefined;
 		};
-		await internal._connection?.connection.close();
+		await internal._connection?.close();
 
 		// Wait and verify no reconnection happened
 		await new Promise<void>((resolve) => {
@@ -408,9 +408,9 @@ describe("RabbitMqClusterMessageProvider", () => {
 
 		// Force connection close to trigger reconnect scheduling
 		const internal = provider as unknown as {
-			_connection: { connection: ChannelModel } | undefined;
+			_connection: ChannelModel | undefined;
 		};
-		await internal._connection?.connection.close();
+		await internal._connection?.close();
 
 		// Immediately disconnect before the reconnect timer fires
 		await new Promise<void>((resolve) => {

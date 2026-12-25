@@ -1,6 +1,4 @@
 import { Buffer } from "node:buffer";
-import type { AmqpConnectionManager } from "amqp-connection-manager";
-import amqpConnectionManager from "amqp-connection-manager";
 import {
 	type ChannelModel,
 	type ConfirmChannel,
@@ -13,6 +11,7 @@ import {
 	Qified,
 	type TopicHandler,
 } from "qified";
+import { connectToCluster } from "./cluster.js";
 
 export {
 	defaultRabbitMqTaskId,
@@ -45,14 +44,15 @@ export type RabbitMqMessageProviderOptions = {
 	 */
 	reconnectTimeInSeconds?: number;
 	/**
-	 * Multi-node RabbitMQ cluster URIs
+	 * Options for the declaration of each topic queue.
+	 * @default { durable: true }
 	 */
 	assertQueueOptions?: Options.AssertQueue;
 };
 
 export type RabbitMqClusterMessageProviderOptions =
 	RabbitMqMessageProviderOptions & {
-		/** Multi-node RabbitMQ cluster URIs */
+		/** Connection URIs of the cluster nodes. The provider tries them in order. */
 		uris: string[];
 	};
 
@@ -68,17 +68,17 @@ export const defaultReconnectTimeInSeconds = 5;
  */
 export class RabbitMqMessageProvider implements MessageProvider {
 	public subscriptions = new Map<string, TopicHandler[]>();
-	protected _assertQueueOptions: Options.AssertQueue;
-	protected _connection: ChannelModel | AmqpConnectionManager | undefined;
-	protected _channel: ConfirmChannel | undefined;
-	protected readonly _consumerTags = new Map<string, string>();
-	protected _uri: string;
-	protected _id: string;
-	protected _reconnectTimeInSeconds: number;
-	protected _reconnecting = false;
+	private readonly _assertQueueOptions: Options.AssertQueue;
+	private _connection: ChannelModel | undefined;
+	private _channel: ConfirmChannel | undefined;
+	private readonly _consumerTags = new Map<string, string>();
+	private _uri: string;
+	private _id: string;
+	private _reconnectTimeInSeconds: number;
+	private _reconnecting = false;
 	protected _closing = false;
-	protected _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-	protected _connectionPromise: Promise<void> | null = null;
+	private _reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	private _connectionPromise: Promise<void> | null = null;
 
 	/**
 	 * Creates an instance of RabbitMqMessageProvider.
@@ -122,6 +122,13 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	 */
 	public set uri(value: string) {
 		this._uri = value;
+		this._resetConnection();
+	}
+
+	/**
+	 * Clears the connection and the channel after a change of the server address.
+	 */
+	protected _resetConnection(): void {
 		this._connection = undefined;
 		this._channel = undefined;
 		// Drop the cached connect promise so the next _connect() opens a fresh
@@ -304,12 +311,19 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	}
 
 	/**
+	 * Opens the AMQP connection that _connect() uses.
+	 */
+	protected async _openConnection(): Promise<ChannelModel> {
+		return connect(this._uri);
+	}
+
+	/**
 	 * Establishes a connection to RabbitMQ and creates a confirm channel.
 	 * Attaches error and close listeners for automatic reconnection.
 	 * Concurrent callers are gated by {@link _connectionPromise} so only one
 	 * underlying connection is opened per lifecycle, even under high concurrency.
 	 */
-	protected async _connect(): Promise<void> {
+	private async _connect(): Promise<void> {
 		if (this._closing) {
 			// Refuse to start a new connection while disconnect() is in progress;
 			// otherwise it would resolve after disconnect returns and leak.
@@ -319,7 +333,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 		if (!this._connectionPromise) {
 			this._connectionPromise = (async () => {
 				try {
-					const connection = await connect(this._uri);
+					const connection = await this._openConnection();
 					this._connection = connection;
 					this._channel = await connection.createConfirmChannel();
 
@@ -352,7 +366,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	 * Schedules a reconnection attempt after the configured delay.
 	 * Skips if reconnection is disabled or already in progress.
 	 */
-	protected _scheduleReconnect(): void {
+	private _scheduleReconnect(): void {
 		if (
 			this._reconnectTimeInSeconds <= 0 ||
 			this._reconnecting ||
@@ -370,7 +384,7 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	/**
 	 * Attempts to reconnect to RabbitMQ and re-establish all active subscriptions.
 	 */
-	protected async _attemptReconnect(): Promise<void> {
+	private async _attemptReconnect(): Promise<void> {
 		if (this._reconnecting || this._closing) {
 			return;
 		}
@@ -437,9 +451,18 @@ export class RabbitMqMessageProvider implements MessageProvider {
 	}
 }
 
+/**
+ * RabbitMQ message provider for a multi-node cluster.
+ * Connects to the first available node. When that node stops, the provider
+ * connects to an available node and starts its subscriptions again.
+ */
 export class RabbitMqClusterMessageProvider extends RabbitMqMessageProvider {
-	protected _uris: string[];
+	private _uris: string[];
 
+	/**
+	 * Creates an instance of RabbitMqClusterMessageProvider.
+	 * @param {RabbitMqClusterMessageProviderOptions} options - Configuration for the provider.
+	 */
 	constructor(options: RabbitMqClusterMessageProviderOptions) {
 		super({
 			assertQueueOptions: {
@@ -454,73 +477,38 @@ export class RabbitMqClusterMessageProvider extends RabbitMqMessageProvider {
 	}
 
 	/**
-	 * Gets or sets the URI for the RabbitMQ server.
-	 * @returns {string} The URI of the RabbitMQ server.
+	 * Gets the connection URIs of the cluster nodes.
+	 * @returns {string[]} The connection URIs of the cluster nodes.
 	 */
 	public get uris(): string[] {
 		return this._uris;
 	}
 
 	/**
-	 * Sets the URI for the RabbitMQ server and resets the connection and channel.
-	 * @param {string} value The new URI for the RabbitMQ server.
+	 * Sets the connection URIs of the cluster nodes and resets the connection and channel.
+	 * @param {string[]} value The new connection URIs.
 	 */
 	public set uris(value: string[]) {
 		this._uris = value;
-		this._connection = undefined;
-		this._channel = undefined;
-		// Drop the cached connect promise so the next _connect() opens a fresh
-		// connection against the new URI instead of resolving against the old one.
-		this._connectionPromise = null;
+		this._resetConnection();
 	}
 
-	protected async _connect(): Promise<void> {
-		if (this._closing) {
-			// Refuse to start a new connection while disconnect() is in progress;
-			// otherwise it would resolve after disconnect returns and leak.
-			throw new Error("MessageProvider is disconnecting");
-		}
+	/**
+	 * Opens a connection to the first cluster node that accepts it.
+	 */
+	protected override async _openConnection(): Promise<ChannelModel> {
+		return connectToCluster(this._uris, "MessageProvider", () => this._closing);
+	}
 
-		if (!this._connectionPromise) {
-			this._connectionPromise = new Promise((resolve, reject) => {
-				try {
-					this._connection = amqpConnectionManager.connect(this._uris);
-					this._connection.on("connect", ({ connection }) => {
-						this._connection?.createChannel({
-							setup: async (channel: ConfirmChannel) => {
-								this._channel = channel;
-								await this._channel.prefetch(1);
-								resolve();
-							},
-						});
-
-						connection.on("close", () => {
-							this._channel = undefined;
-							this._connection = undefined;
-							// Drop the cached promise so the next caller re-connects
-							// instead of resolving against the dead connection.
-							this._connectionPromise = null;
-							if (!this._closing) {
-								this._scheduleReconnect();
-							}
-						});
-					});
-
-					this._connection.on("connectFailed", () => {
-						reject(new Error("MessageProvider failed to connect"));
-					});
-
-					this._connection.on("error", (err) => {
-						reject(err);
-					});
-				} catch (error) {
-					this._connectionPromise = null;
-					reject(error);
-				}
-			});
-		}
-
-		return this._connectionPromise;
+	/**
+	 * Sets up a consumer that receives one message at a time.
+	 */
+	protected override async _setupConsumer(
+		channel: ConfirmChannel,
+		topic: string,
+	): Promise<void> {
+		await channel.prefetch(1);
+		await super._setupConsumer(channel, topic);
 	}
 }
 
