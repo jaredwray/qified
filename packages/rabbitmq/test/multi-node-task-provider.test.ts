@@ -104,6 +104,9 @@ test("continues on a different node after its node stops", async () => {
 	});
 	await provider.enqueue(queue, { data: "before" });
 	await vi.waitFor(() => expect(received).toEqual(["before"]), waitOptions);
+	// The reply on the same channel shows that the broker has the acknowledgment.
+	// Without it, the broker correctly delivers the task again after the stop.
+	await provider.getQueueStats(queue);
 
 	node1.stop();
 	await vi.waitFor(() => expect(node2.isConnected()).toBe(true), waitOptions);
