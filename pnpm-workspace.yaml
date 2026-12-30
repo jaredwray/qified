@@ -18,6 +18,12 @@ minimumReleaseAgeExclude:
 trustPolicyExclude:
   - writr
 
+# style-to-object@2.0.2 pins inline-style-parser@0.2.9. The parent that
+# depends on 0.2.11 is still inside the 7-day cooldown, so this override
+# selects the patched release.
+overrides:
+  inline-style-parser: 0.2.11
+
 # Approved build scripts — code-reviewed allowlist (replaces onlyBuiltDependencies)
 allowBuilds:
   esbuild: true
